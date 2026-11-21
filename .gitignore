@@ -1,3 +1,6 @@
-.DS_Store
-target/
+/target
+Cargo.lock
+screenshots/
 *.swp
+*~
+.DS_Store
