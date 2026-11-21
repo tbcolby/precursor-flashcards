@@ -1,0 +1,14 @@
+{
+    "flashcards": {
+        "context_name": "Flashcards",
+        "menu_name": {
+            "appmenu.flashcards": {
+                "en": "Flashcards",
+                "en-tts": "Flashcards",
+                "fr": "Flashcards",
+                "ja": "Flashcards",
+                "zh": "Flashcards"
+            }
+        }
+    }
+}
