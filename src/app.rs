@@ -633,7 +633,8 @@ impl App {
         let Some(o) = self.open.as_mut() else { return };
         let Some(session) = o.session.as_mut() else { return };
         if !o.flipped {
-            if matches!(key, Key::Enter | Key::Char(' ') | Key::F(2)) {
+            // A grade before the answer was seen shows the answer first.
+            if matches!(key, Key::Enter | Key::Char(' ' | '1' | '2' | '3') | Key::F(2)) {
                 o.flipped = true;
             }
             return;

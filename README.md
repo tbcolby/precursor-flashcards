@@ -24,7 +24,7 @@ Every screen leaves with Backspace or F4 (the `∴` menu key belongs to the OS).
 |--------|------|
 | Deck list | Up/Down (or J/K), Enter browse, R study due cards, N new deck, I import, M manage, Q / Backspace / F4 leave the app |
 | Browse | Space / Enter / F2 flip, Right / N / F3 next, Left / P previous, S shuffle, A add cards, E edit, X delete (then Y), B backs or fronts first, R study, Q / Backspace / F4 back |
-| Study | Space / Enter / F2 show the answer, then 1 again, 2 or Enter good, 3 easy; T or F3 type the answers (F3 stops; Enter checks, and then means again after a wrong answer); Q / Backspace / F4 end the session (graded cards are kept) |
+| Study | Space / Enter / F2 show the answer (so do 1, 2 and 3), then 1 again, 2 or Enter good, 3 easy; T or F3 type the answers (F3 stops; Enter checks, and then means again after a wrong answer); Q / Backspace / F4 end the session (graded cards are kept) |
 | New or edited card | Type; Enter next side, then save; F2 save; Up/Down side; Backspace on an empty side goes back one; F4 back (twice if something was typed) |
 | Manage | A add cards, N rename, B backs or fronts first, E export, D delete (then Y to confirm), Q / Backspace / F4 back |
 | Transfer | Q / Backspace / F4 cancel and stop listening |
