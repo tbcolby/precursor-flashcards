@@ -34,6 +34,9 @@ pub struct Deck {
     pub version: u32,
     pub name: String,
     pub cards: Vec<Card>,
+    /// Ask with the back and answer with the front. Missing before 0.3.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub backs_first: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +48,7 @@ pub enum DeckError {
 
 impl Deck {
     pub fn new(name: &str, cards: Vec<Card>) -> Deck {
-        let mut d = Deck { version: VERSION, name: clean_name(name), cards };
+        let mut d = Deck { version: VERSION, name: clean_name(name), cards, backs_first: false };
         d.sanitize();
         d
     }
@@ -64,12 +67,44 @@ impl Deck {
     pub fn to_bytes(&self) -> Vec<u8> { serde_json::to_vec(self).unwrap_or_default() }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Deck, DeckError> {
-        let mut d: Deck = serde_json::from_slice(bytes).map_err(|_| DeckError::Parse)?;
+        // A whole deck, whatever follows it (an older record's tail, say).
+        let mut d = match serde_json::Deserializer::from_slice(bytes).into_iter::<Deck>().next() {
+            Some(Ok(d)) => d,
+            _ => Deck::salvage(bytes).ok_or(DeckError::Parse)?,
+        };
         if d.version > VERSION {
             return Err(DeckError::Newer(d.version));
         }
         d.sanitize();
         Ok(d)
+    }
+
+    /// What can still be read of a damaged record: every card that is whole.
+    fn salvage(bytes: &[u8]) -> Option<Deck> {
+        fn read<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+            serde_json::Deserializer::from_str(s).into_iter::<T>().next()?.ok()
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let after = |tag: &str| text.find(tag).map(|i| &text[i + tag.len()..]);
+        let cards: Vec<Card> = text.match_indices("{\"f\":").filter_map(|(i, _)| read(&text[i..])).take(MAX_CARDS).collect();
+        if cards.is_empty() {
+            return None;
+        }
+        Some(Deck {
+            version: after("\"version\":").and_then(read).unwrap_or(VERSION),
+            name: after("\"name\":").and_then(read).unwrap_or_else(|| "Recovered deck".into()),
+            backs_first: text.contains("\"backs_first\":true"),
+            cards,
+        })
+    }
+
+    /// A card's question and answer, the way round this deck is studied.
+    pub fn sides<'a>(&self, card: &'a Card) -> (&'a str, &'a str) {
+        if self.backs_first {
+            (&card.back, &card.front)
+        } else {
+            (&card.front, &card.back)
+        }
     }
 
     pub fn states(&self) -> Vec<CardState> { self.cards.iter().map(|c| c.state).collect() }
@@ -167,10 +202,46 @@ mod tests {
         d.version = 9;
         assert_eq!(Deck::from_bytes(&d.to_bytes()), Err(DeckError::Newer(9)));
         assert_eq!(Deck::from_bytes(b"not json"), Err(DeckError::Parse));
-        // a record followed by stale bytes is rejected whole, never half-read
+        // stale bytes after a record are ignored
         let mut b = demo_deck().to_bytes();
-        b.extend_from_slice(b"stale tail\"}]}");
-        assert_eq!(Deck::from_bytes(&b), Err(DeckError::Parse));
+        b.extend_from_slice(b"stale {\"f\":\"x\",\"b\":\"y\"}]}");
+        assert_eq!(Deck::from_bytes(&b), Ok(demo_deck()));
+    }
+
+    /// A cut or changed record gives back every card that is whole.
+    #[test]
+    fn damaged_decks_give_back_their_cards() {
+        let mut whole = demo_deck();
+        whole.backs_first = true;
+        whole.cards[1].front = "say \"{\\ é\"".into();
+        let b = whole.to_bytes();
+        let mut most = 0;
+        for i in 0..b.len() {
+            if let Ok(d) = Deck::from_bytes(&b[..i]) {
+                assert!(d.cards.iter().zip(&whole.cards).all(|(a, b)| a == b), "cut at {i}");
+                assert!(d.cards.len() >= most);
+                most = d.cards.len();
+            }
+            for bad in [0, b'"', 0xff, b'}'] {
+                let mut c = b.clone();
+                c[i] = bad;
+                if let Ok(d) = Deck::from_bytes(&c) {
+                    assert!(d.cards.len() + 1 >= whole.cards.len(), "byte {i}: one card at most is lost");
+                }
+            }
+        }
+        assert_eq!(most, whole.cards.len());
+    }
+
+    #[test]
+    fn decks_saved_before_backs_first_still_load() {
+        let old = br#"{"version":1,"name":"Old","cards":[{"f":"a","b":"b","bx":2,"due":20000,"n":3,"l":1}]}"#;
+        let mut d = Deck::from_bytes(old).unwrap();
+        assert_eq!(d.sides(&d.cards[0]), ("a", "b"));
+        assert_eq!(d.to_bytes(), old, "and are written the same");
+        d.backs_first = true;
+        let d = Deck::from_bytes(&d.to_bytes()).unwrap();
+        assert_eq!(d.sides(&d.cards[0]), ("b", "a"));
     }
 
     #[test]

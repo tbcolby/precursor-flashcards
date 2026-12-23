@@ -1,5 +1,7 @@
 //! Flashcards logic with no Xous dependencies.
 //!
+//! * [`answer`]: whether a typed answer is right.
+//! * [`form`]: typing cards and deck names on the device.
 //! * [`deck`]: the per-deck record (one PDDB key each), limits and the 0.1 binary reader.
 //! * [`tsv`]: import/export text format, name rules.
 //! * [`sched`]: Leitner-style spaced repetition and study sessions.
@@ -9,7 +11,9 @@ pub use precursor_appkit_core::entropy::{Entropy, EntropyError};
 pub use precursor_appkit_core::records::is_key as is_record_key;
 pub use precursor_appkit_core::text::TextField;
 
+pub mod answer;
 pub mod deck;
+pub mod form;
 pub mod sched;
 pub mod tsv;
 pub mod xfer;

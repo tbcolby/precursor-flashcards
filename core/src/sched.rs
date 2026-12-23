@@ -77,6 +77,28 @@ pub fn next_due_in(states: &[CardState], today: u32) -> Option<u32> {
     states.iter().filter(|s| !s.is_due(today)).map(|s| s.due - today).min()
 }
 
+/// Cards never seen, then cards in each box: how well a deck is known.
+pub fn known(states: &[CardState]) -> [usize; INTERVALS.len() + 1] {
+    let mut out = [0; INTERVALS.len() + 1];
+    for s in states {
+        out[if s.is_new() { 0 } else { 1 + s.box_.min(MAX_BOX) as usize }] += 1;
+    }
+    out
+}
+
+/// Cards that come up on each of the next `N` days, today first. Cards that
+/// are overdue count for today.
+pub fn coming<const N: usize>(states: &[CardState], today: u32) -> [usize; N] {
+    let mut out = [0; N];
+    for s in states {
+        let day = if s.is_due(today) { 0 } else { (s.due - today) as usize };
+        if let Some(n) = out.get_mut(day) {
+            *n += 1;
+        }
+    }
+    out
+}
+
 /// A run through the cards that are due. Cards answered `Again` go to the back of the queue
 /// and come round again before the session ends.
 #[derive(Debug, Clone)]
@@ -261,5 +283,18 @@ mod tests {
             led[Session::start(&states, 0, &mut e).unwrap().unwrap().current().unwrap()] += 1;
         }
         assert!(led.iter().all(|&c| (120..280).contains(&c)), "{led:?}");
+    }
+
+    #[test]
+    fn known_and_coming_count_every_card() {
+        let mut s = vec![CardState::default(); 5];
+        s[1].apply(Grade::Good, 100);
+        s[2].apply(Grade::Easy, 100);
+        s[3].apply(Grade::Again, 100);
+        s[4] = CardState { box_: 5, due: 50, reviews: 9, lapses: 0 };
+        assert_eq!(known(&s), [1, 1, 1, 1, 0, 0, 1]);
+        assert_eq!(coming::<7>(&s, 100), [3, 1, 0, 1, 0, 0, 0]);
+        assert_eq!(coming::<2>(&s, 100), [3, 1]);
+        assert_eq!(coming::<7>(&[CardState { due: u32::MAX, ..CardState::default() }], 0)[0], 1);
     }
 }

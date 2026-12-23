@@ -1,12 +1,16 @@
 //! Key handling, saving and drawing for Flashcards. Deck records, TSV, scheduling and the
 //! transfer handshake live in `flashcards-core`.
 
-use flashcards_core::deck::{self, decode_legacy, Deck};
-use flashcards_core::sched::{next_due_in, Grade, Session};
+use flashcards_core::answer::{self, Verdict};
+use flashcards_core::deck::{self, decode_legacy, Card, Deck, MAX_CARDS};
+use flashcards_core::form::{Form, Out, Purpose};
+use flashcards_core::sched::{coming, known, next_due_in, Grade, Session};
 use flashcards_core::tsv::{cards_to_tsv, parse_tsv, to_cards};
 use flashcards_core::xfer::{failure_text, one_time_code, MAX_IMPORT_BYTES, TIMEOUT_SECS};
-use flashcards_core::{is_record_key, shuffled_order};
-use gam::menu::Point;
+use flashcards_core::{is_record_key, shuffled_order, TextField};
+use core::fmt::Write;
+
+use gam::menu::{PixelColor, Point, TextBounds, TextView};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -56,6 +60,57 @@ fn days(n: u32) -> String {
 
 fn cards(n: usize) -> String { format!("{n} card{}", if n == 1 { "" } else { "s" }) }
 
+fn clip_to(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        format!("{}…", s.chars().take(max - 1).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+/// Text ending at the right margin, on a line that is already drawn.
+fn right(s: &Screen, y: isize, text: &str) {
+    let mut tv = TextView::new(s.gid(), TextBounds::GrowableFromTr(Point::new(s.size().x - 12, y), 100));
+    tv.style = GlyphStyle::Regular;
+    tv.clear_area = false;
+    tv.draw_border = false;
+    tv.margin = Point::new(0, 0);
+    write!(tv.text, "{text}").ok();
+    s.gam().post_textview(&mut tv).ok();
+}
+
+const CHART_H: isize = 172;
+
+/// How well a deck is known, a bar for each step, and what comes up when.
+fn draw_known(s: &Screen, top: isize, deck: &Deck, today: Option<u32>) -> isize {
+    let w = s.size().x;
+    let small = s.line_height(GlyphStyle::Small);
+    let states = deck.states();
+    let counts = known(&states);
+    let most = counts.iter().copied().max().unwrap_or(0).max(1) as isize;
+    let mut y = top + 4;
+    s.line(Point::new(6, y), Point::new(w - 7, y));
+    y += 6;
+    s.text_in(Point::new(6, y), Point::new(w - 6, y + small), GlyphStyle::Small, "How well you know it: cards by the wait until next time");
+    y += small + 6;
+    for (label, n) in ["not seen", "missed", "1 day", "3 days", "a week", "16 days", "35 days"].iter().zip(counts) {
+        s.text_in(Point::new(12, y), Point::new(74, y + small), GlyphStyle::Small, label);
+        let len = (w - 78 - 44) * n as isize / most;
+        s.fill(Point::new(78, y + 1), Point::new(78 + len.max(1), y + small - 2), PixelColor::Dark);
+        if n > 0 {
+            s.text_in(Point::new(84 + len, y), Point::new(w - 6, y + small), GlyphStyle::Small, &n.to_string());
+        }
+        y += small + 4;
+    }
+    if let Some(t) = today {
+        let c = coming::<7>(&states, t);
+        let text = format!("Today {}, tomorrow {}, the five days after {}", c[0], c[1], c[2..].iter().sum::<usize>());
+        s.text_in(Point::new(6, y + 2), Point::new(w - 6, y + 2 + small), GlyphStyle::Small, &text);
+        y += small + 4;
+    }
+    y
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     List,
@@ -64,6 +119,8 @@ enum View {
     Summary,
     DeckMenu { confirm_delete: bool },
     Transfer,
+    /// Typing a card or a name.
+    Edit,
 }
 
 /// The deck being reviewed.
@@ -74,6 +131,14 @@ struct Open {
     pos: usize,
     flipped: bool,
     session: Option<Session>,
+    /// The answer typed so far, or that was checked.
+    typed: TextField,
+}
+
+impl Open {
+    fn new(idx: usize, n: usize) -> Open {
+        Open { idx, order: (0..n).collect(), pos: 0, flipped: false, session: None, typed: TextField::with_max(120) }
+    }
 }
 
 pub struct App {
@@ -93,6 +158,11 @@ pub struct App {
     next_xfer_id: usize,
     help: bool,
     status: String,
+    form: Option<Form>,
+    /// Asked whether the card on screen goes.
+    delete_card: bool,
+    /// Answers are typed while studying.
+    typing: bool,
 }
 
 impl App {
@@ -113,6 +183,9 @@ impl App {
             next_xfer_id: 1,
             help: false,
             status: String::new(),
+            form: None,
+            delete_card: false,
+            typing: false,
         };
         app.reload();
         app
@@ -128,7 +201,9 @@ impl App {
     /// (Re)load the decks: at start and when the set of open PDDB bases changes.
     pub fn reload(&mut self) {
         self.save();
-        self.open = None;
+        self.delete_card = false;
+        // A form being typed stays open if its deck is still there.
+        let editing = self.open.take().filter(|_| self.view == View::Edit).map(|o| self.decks[o.idx].key.clone());
         if matches!(self.view, View::Browse | View::Study | View::Summary | View::DeckMenu { .. }) {
             self.view = View::List;
         }
@@ -158,6 +233,15 @@ impl App {
         }
         self.seed_demo(loaded.unreadable);
         self.list.clamp(self.decks.len(), self.visible_rows);
+        if let Some(key) = editing {
+            match self.decks.iter().position(|e| e.key == key) {
+                Some(i) => self.open = Some(Open::new(i, self.decks[i].deck.cards.len())),
+                None => {
+                    self.form = None;
+                    self.view = View::List;
+                }
+            }
+        }
     }
 
     /// First run: add the demo deck once. A marker key stops it coming back after the user
@@ -243,7 +327,7 @@ impl App {
             self.help = false; // any key closes help
             return Action::Stay;
         }
-        if key == Key::F(1) {
+        if key == Key::F(1) && self.view != View::Edit {
             self.help = true;
             return Action::Stay;
         }
@@ -255,6 +339,7 @@ impl App {
             View::Summary => self.close_deck(),
             View::DeckMenu { confirm_delete } => self.menu_key(key, confirm_delete),
             View::Transfer => self.transfer_key(key),
+            View::Edit => self.edit_key(key),
         }
         Action::Stay
     }
@@ -269,11 +354,12 @@ impl App {
             Key::Char('r') | Key::Char('R') => self.open_deck(true),
             Key::Char('i') | Key::Char('I') => self.start_transfer(Kind::Import),
             Key::Char('m') | Key::Char('M') => {
-                if len > 0 {
-                    self.open = Some(Open { idx: self.list.selected, order: vec![], pos: 0, flipped: false, session: None });
+                if let Some(e) = self.decks.get(self.list.selected) {
+                    self.open = Some(Open::new(self.list.selected, e.deck.cards.len()));
                     self.view = View::DeckMenu { confirm_delete: false };
                 }
             }
+            Key::Char('n') | Key::Char('N') => self.edit(Form::name(Purpose::NewDeck, "")),
             _ => {}
         }
         Action::Stay
@@ -282,14 +368,12 @@ impl App {
     fn open_deck(&mut self, study: bool) {
         let idx = self.list.selected;
         let Some(e) = self.decks.get(idx) else { return };
-        if e.deck.cards.is_empty() {
-            self.status = "This deck has no cards".into();
-            return;
-        }
         let n = e.deck.cards.len();
-        let order = (0..n).collect();
-        self.open = Some(Open { idx, order, pos: 0, flipped: false, session: None });
-        if study {
+        self.open = Some(Open::new(idx, n));
+        if n == 0 {
+            // An empty deck wants its first card.
+            self.edit(Form::card(Purpose::NewCard, None));
+        } else if study {
             self.start_study();
         } else {
             self.view = View::Browse;
@@ -314,6 +398,7 @@ impl App {
             Ok(Some(s)) => {
                 o.session = Some(s);
                 o.flipped = false;
+                o.typed.clear();
                 self.view = View::Study;
             }
             Ok(None) => {
@@ -331,6 +416,12 @@ impl App {
     }
 
     fn browse_key(&mut self, key: Key) {
+        if core::mem::take(&mut self.delete_card) {
+            if matches!(key, Key::Char('y') | Key::Char('Y')) {
+                self.delete_shown_card();
+            }
+            return;
+        }
         if key.is_back() || key == Key::Char('q') {
             return self.close_deck();
         }
@@ -358,12 +449,177 @@ impl App {
                 }
                 Err(_) => self.status = "TRNG error: not shuffled".into(),
             },
+            Key::Char('b') | Key::Char('B') => self.turn_deck(),
+            Key::Char('a') | Key::Char('A') => self.edit(Form::card(Purpose::NewCard, None)),
+            Key::Char('e') | Key::Char('E') => {
+                if let Some(&i) = o.order.get(o.pos) {
+                    let form = Form::card(Purpose::EditCard(i), self.decks[o.idx].deck.cards.get(i));
+                    self.edit(form);
+                }
+            }
+            Key::Char('x') | Key::Char('X') => self.delete_card = n > 0,
             Key::Char('r') | Key::Char('R') => self.start_study(),
             _ => {}
         }
     }
 
+    /// Ask with the backs, or with the fronts again.
+    fn turn_deck(&mut self) {
+        let Some(o) = self.open.as_mut() else { return };
+        let e = &mut self.decks[o.idx];
+        e.deck.backs_first = !e.deck.backs_first;
+        e.dirty = true;
+        o.flipped = false;
+        self.status = if e.deck.backs_first { "Asks with the backs now" } else { "Asks with the fronts now" }.into();
+    }
+
+    // ---------------------------------------------------------------- editing
+
+    fn edit(&mut self, form: Form) {
+        let full = self.open.as_ref().is_some_and(|o| self.decks[o.idx].deck.cards.len() >= MAX_CARDS);
+        if form.purpose == Purpose::NewCard && full {
+            self.status = format!("This deck is full: {MAX_CARDS} cards");
+            return;
+        }
+        self.form = Some(form);
+        self.view = View::Edit;
+    }
+
+    /// Back to the cards, or to the list if there are none.
+    fn close_form(&mut self) {
+        self.form = None;
+        let Some(o) = self.open.as_mut() else {
+            self.view = View::List;
+            return;
+        };
+        let n = self.decks[o.idx].deck.cards.len();
+        if n == 0 {
+            return self.close_deck();
+        }
+        if o.order.len() != n {
+            o.order = (0..n).collect();
+        }
+        o.pos = o.pos.min(n - 1);
+        o.flipped = false;
+        self.view = View::Browse;
+    }
+
+    fn edit_key(&mut self, key: Key) {
+        let Some(form) = self.form.as_mut() else { return };
+        match form.on_key(key) {
+            Out::Stay => return,
+            Out::Cancel => return self.close_form(),
+            Out::Save => {}
+        }
+        let purpose = form.purpose;
+        let (first, second) = (form.text(0).to_string(), form.text(1).to_string());
+        if purpose == Purpose::NewDeck {
+            let existing: Vec<&str> = self.decks.iter().map(|e| e.deck.name.as_str()).collect();
+            let d = Deck::new(&deck::unique_name(&first, &existing), vec![]);
+            match self.store.create_record(DECK_PREFIX, &mut self.trng, &d.to_bytes()) {
+                Ok(key) => {
+                    self.decks.push(Entry { key: key.clone(), deck: d, dirty: false });
+                    self.show_deck(&key);
+                    self.edit(Form::card(Purpose::NewCard, None));
+                }
+                Err(e) => {
+                    log::error!("new deck failed: {:?}", e.kind());
+                    form.note = "Not saved: storage is full or failing".into();
+                }
+            }
+            return;
+        }
+        let Some(o) = self.open.as_mut() else { return };
+        let entry = &mut self.decks[o.idx];
+        entry.dirty = true;
+        let key = entry.key.clone();
+        match purpose {
+            Purpose::RenameDeck => entry.deck.name = deck::clean_name(&first),
+            Purpose::EditCard(i) => {
+                if let Some(c) = entry.deck.cards.get_mut(i) {
+                    // Its schedule stays: a mended card is still the same card.
+                    let state = c.state;
+                    *c = Card { state, ..Card::new(&first, &second) };
+                }
+            }
+            _ => {
+                entry.deck.cards.push(Card::new(&first, &second));
+                o.order.push(entry.deck.cards.len() - 1);
+                o.pos = o.order.len() - 1;
+            }
+        }
+        let n = entry.deck.cards.len();
+        self.save();
+        match purpose {
+            Purpose::RenameDeck => {
+                self.form = None;
+                self.show_deck(&key);
+                self.view = View::DeckMenu { confirm_delete: false };
+            }
+            Purpose::EditCard(_) => self.close_form(),
+            _ => {
+                self.close_form();
+                let failed = self.status.clone();
+                self.edit(Form::card(Purpose::NewCard, None));
+                if let Some(f) = self.form.as_mut() {
+                    f.note = if failed.is_empty() { format!("Card {n} added. Another one, or F4 when done.") } else { failed };
+                }
+            }
+        }
+    }
+
+    /// Sort the decks by name again and open this one.
+    fn show_deck(&mut self, key: &str) {
+        self.decks.sort_by_key(|e| e.deck.name.to_lowercase());
+        if let Some(i) = self.decks.iter().position(|e| e.key == key) {
+            self.list.selected = i;
+            self.list.clamp(self.decks.len(), self.visible_rows);
+            self.open = Some(Open::new(i, self.decks[i].deck.cards.len()));
+        }
+    }
+
+    fn delete_shown_card(&mut self) {
+        let Some(o) = self.open.as_mut() else { return };
+        let Some(&i) = o.order.get(o.pos) else { return };
+        let entry = &mut self.decks[o.idx];
+        entry.deck.cards.remove(i);
+        entry.dirty = true;
+        o.order.remove(o.pos);
+        o.order.iter_mut().filter(|c| **c > i).for_each(|c| *c -= 1);
+        self.save();
+        self.close_form();
+        if self.status.is_empty() {
+            self.status = "Card deleted".into();
+        }
+    }
+
     fn study_key(&mut self, key: Key) {
+        // While an answer is typed, letters and Backspace belong to it.
+        if self.typing {
+            if let Some(o) = self.open.as_mut().filter(|o| !o.flipped) {
+                match key {
+                    Key::Char(c) => {
+                        o.typed.insert(c);
+                        return;
+                    }
+                    Key::Backspace if !o.typed.is_empty() => {
+                        o.typed.backspace();
+                        return;
+                    }
+                    Key::Left => return o.typed.left(),
+                    Key::Right => return o.typed.right(),
+                    _ => {}
+                }
+            }
+        }
+        let flipped = self.open.as_ref().is_some_and(|o| o.flipped);
+        if !flipped && matches!(key, Key::F(3) | Key::Char('t') | Key::Char('T')) {
+            self.typing = !self.typing;
+            if let Some(o) = self.open.as_mut() {
+                o.typed.clear();
+            }
+            return;
+        }
         if key.is_back() || key == Key::Char('q') {
             // end the session early; what was graded is kept, and summed up
             if self.open.as_ref().and_then(|o| o.session.as_ref()).is_some_and(|s| s.reviewed() > 0) {
@@ -382,8 +638,13 @@ impl App {
             }
             return;
         }
+        let deck = &self.decks[o.idx].deck;
+        let answer = session.current().and_then(|i| deck.cards.get(i)).map_or("", |c| deck.sides(c).1);
+        let wrong = !o.typed.is_empty() && answer::check(o.typed.as_str(), answer) == Verdict::Wrong;
         let grade = match key {
             Key::Char('1') => Grade::Again,
+            // After a wrong answer Enter means that.
+            Key::Enter | Key::Char(' ') if wrong => Grade::Again,
             Key::Char('2') | Key::Enter | Key::Char(' ') => Grade::Good,
             Key::Char('3') => Grade::Easy,
             Key::F(2) => {
@@ -398,6 +659,7 @@ impl App {
         deck.set_states(&states);
         self.decks[o.idx].dirty = true;
         o.flipped = false;
+        o.typed.clear();
         if session.current().is_none() {
             self.save();
             self.view = View::Summary;
@@ -416,6 +678,14 @@ impl App {
             k if k.is_back() || k == Key::Char('q') => self.close_deck(),
             Key::Char('e') | Key::Char('E') => self.start_transfer(Kind::Export),
             Key::Char('d') | Key::Char('D') => self.view = View::DeckMenu { confirm_delete: true },
+            Key::Char('a') | Key::Char('A') => self.edit(Form::card(Purpose::NewCard, None)),
+            Key::Char('b') | Key::Char('B') => self.turn_deck(),
+            Key::Char('n') | Key::Char('N') => {
+                if let Some(o) = &self.open {
+                    let form = Form::name(Purpose::RenameDeck, &self.decks[o.idx].deck.name);
+                    self.edit(form);
+                }
+            }
             _ => {}
         }
     }
@@ -552,6 +822,7 @@ impl App {
                 View::Summary => self.draw_summary(),
                 View::DeckMenu { confirm_delete } => self.draw_menu(confirm_delete),
                 View::Transfer => self.draw_transfer(),
+                View::Edit => self.draw_edit(),
             }
         }
         self.screen.flush();
@@ -567,24 +838,32 @@ impl App {
         let today = self.today();
         let s = &self.screen;
         let top = s.header("Flashcards");
-        let bottom = s.footer("Enter browse · R study · I import · M manage · F1 help");
+        let bottom = s.footer("R study · Enter cards · N new · M manage · F1 help");
         if self.decks.is_empty() {
-            s.para(top, bottom, GlyphStyle::Regular, "No decks. Press I to import one over the network.");
+            s.para(top, bottom, GlyphStyle::Regular, "No decks yet.\n\nN makes one here, card by card.\nI brings one in from a computer.");
         } else {
-            let items: Vec<String> = self
-                .decks
-                .iter()
-                .map(|e| match today {
-                    Some(t) => format!("{} ({} due / {})", e.deck.name, e.deck.due_count(t), e.deck.cards.len()),
-                    None => format!("{} ({} cards)", e.deck.name, e.deck.cards.len()),
-                })
-                .collect();
-            self.visible_rows = s.list(top, bottom - 36, &items, &self.list).max(1);
+            let items: Vec<String> = self.decks.iter().map(|e| clip_to(&e.deck.name, 30)).collect();
+            let split = bottom - CHART_H - 40;
+            self.visible_rows = s.list(top, split, &items, &self.list).max(1);
+            let row_h = s.line_height(GlyphStyle::Regular) + 4;
+            for (row, i) in self.list.visible_range(items.len(), self.visible_rows).enumerate() {
+                let d = &self.decks[i].deck;
+                let text = match today.map(|t| d.due_count(t)) {
+                    _ if d.cards.is_empty() => "empty".into(),
+                    Some(0) => "done".into(),
+                    Some(n) => format!("{n} due"),
+                    None => cards(d.cards.len()),
+                };
+                right(s, top + row as isize * row_h + 2, &text);
+            }
+            if let Some(e) = self.decks.get(self.list.selected) {
+                draw_known(s, split, &e.deck, today);
+            }
         }
         if self.status.is_empty() {
             if let Some(t) = today {
                 let due: usize = self.decks.iter().map(|e| e.deck.due_count(t)).sum();
-                let text = if due == 0 { "All done for today.".into() } else { format!("{} to study today. R starts the chosen deck.", cards(due)) };
+                let text = if due == 0 { "All done for today.".into() } else { format!("{} to study today. R starts the marked deck.", cards(due)) };
                 s.para(bottom - 20, bottom, GlyphStyle::Small, &text);
             }
         }
@@ -602,11 +881,15 @@ impl App {
         };
         let top = s.header(&format!("{}  {}", deck::clean_name(&deck.name), progress));
         let bottom = s.footer(match (studying, o.flipped) {
-            (true, false) => "Space show the answer · Backspace end",
-            (true, true) => "1 2 3 how did it go? · Backspace end",
-            (false, _) => "Space flip · ←→ card · S shuffle · R study · F4 back",
+            (true, false) if self.typing => "Enter check · F3 stop typing · F4 end",
+            (true, false) => "Space show the answer · T type it · F4 end",
+            (true, true) => "1 2 3 how did it go? · F4 end",
+            (false, _) if self.delete_card => "Y delete this card · any other key keeps it",
+            (false, _) => "Space flip · ←→ card · A add · E edit · R study · F1",
         });
         let Some(card) = deck.cards.get(card_idx) else { return };
+        let (question, reply) = deck.sides(card);
+        let verdict = (studying && !o.typed.is_empty()).then(|| answer::check(o.typed.as_str(), reply));
         let grading = studying && o.flipped;
         let w = s.size().x;
         let (small, bold) = (s.line_height(GlyphStyle::Small), s.line_height(GlyphStyle::Bold));
@@ -625,12 +908,34 @@ impl App {
             s.text_centered(Point::new(left, at), Point::new(right, y + height), style, text);
         };
         if o.flipped {
-            y += s.text_in(Point::new(left, y), Point::new(right, y + 9 * small), GlyphStyle::Small, &card.front) + 8;
+            y += s.text_in(Point::new(left, y), Point::new(right, y + 9 * small), GlyphStyle::Small, question) + 8;
             s.line(Point::new(left, y), Point::new(right, y));
             y += 8;
-            say(y, &card.back, br.y - y - 6);
+            let below = if verdict.is_some() { 3 * small + 14 } else { 0 };
+            say(y, reply, br.y - y - 6 - below);
+            if let Some(v) = verdict {
+                let y = br.y - below;
+                s.line(Point::new(left, y), Point::new(right, y));
+                let word = match v {
+                    Verdict::Right => "Right! You wrote:",
+                    Verdict::Nearly => "Nearly. You wrote:",
+                    Verdict::Wrong => "You wrote:",
+                };
+                s.text_in(Point::new(left, y + 6), Point::new(right, y + 6 + small), GlyphStyle::Small, word);
+                s.text_in(Point::new(left, y + 8 + small), Point::new(right, y + 8 + 3 * small), GlyphStyle::Small, o.typed.as_str());
+            }
+        } else if studying && self.typing {
+            let reg = s.line_height(GlyphStyle::Regular);
+            let box_top = br.y - 2 * reg - 18;
+            say(y, question, box_top - y - 6);
+            // The end of a long answer is what is being typed.
+            let shown = o.typed.display_with_cursor('|');
+            let n = shown.chars().count();
+            let shown: String = shown.chars().skip(n.saturating_sub(70)).collect();
+            s.text_in(Point::new(left + 4, box_top + 5), Point::new(right - 4, box_top + 5 + 2 * reg), GlyphStyle::Regular, &shown);
+            s.frame(Point::new(left - 4, box_top), Point::new(right + 4, br.y - 8), 1);
         } else {
-            say(y, &card.front, br.y - y - 6);
+            say(y, question, br.y - y - 6);
         }
         s.frame(tl, br, 2);
         for i in [3, 6] {
@@ -648,10 +953,15 @@ impl App {
                 let y = foot + 6;
                 s.text_centered(Point::new(x + 2, y + 3), Point::new(x + each - 6, y + 3 + bold), GlyphStyle::Bold, name);
                 s.text_centered(Point::new(x + 2, y + 5 + bold), Point::new(x + each - 6, y + 5 + bold + small), GlyphStyle::Small, &when);
-                s.frame(Point::new(x, y), Point::new(x + each - 4, y + bold + small + 9), 1);
+                // Thick: what Enter means.
+                let enter = if verdict == Some(Verdict::Wrong) { 0 } else { 1 };
+                s.frame(Point::new(x, y), Point::new(x + each - 4, y + bold + small + 9), if i == enter { 2 } else { 1 });
             }
         } else {
-            self.status_line(bottom);
+            let text = if self.delete_card { "Delete this card? It can't be brought back." } else { self.status.as_str() };
+            if !text.is_empty() {
+                s.text(bottom - small - 1, GlyphStyle::Small, text);
+            }
         }
     }
 
@@ -691,18 +1001,52 @@ impl App {
         self.status_line(bottom);
     }
 
-    fn draw_menu(&self, confirm: bool) {
+    fn draw_menu(&mut self, confirm: bool) {
+        let today = self.today();
         let s = &self.screen;
         let Some(o) = self.open.as_ref() else { return };
         let d = &self.decks[o.idx].deck;
         let top = s.header("Manage deck");
-        let bottom = s.footer(if confirm { "Y delete · any other key cancels" } else { "E export · D delete · Backspace back" });
+        let bottom = s.footer(if confirm { "Y delete · any other key cancels" } else { "A add · N rename · B turn · E export · D delete" });
         let y = s.para(top, bottom, GlyphStyle::Bold, &d.name);
-        let y = s.para(y, bottom, GlyphStyle::Regular, &cards(d.cards.len()));
+        let asks = if d.backs_first { "asks with the backs" } else { "asks with the fronts" };
+        let y = s.para(y, bottom, GlyphStyle::Regular, &format!("{}, {asks}", cards(d.cards.len())));
+        let y = draw_known(s, y + 8, d, today) + 8;
         if confirm {
-            s.para(y, bottom, GlyphStyle::Bold, "Delete this deck permanently?");
+            s.para(y, bottom, GlyphStyle::Bold, "Delete this deck? This can't be undone.");
         }
         self.status_line(bottom);
+    }
+
+    fn draw_edit(&self) {
+        let s = &self.screen;
+        let Some(form) = self.form.as_ref() else { return };
+        let title = match (form.purpose, &self.open) {
+            (Purpose::NewDeck, _) => "New deck".into(),
+            (Purpose::RenameDeck, _) => "Rename deck".into(),
+            (Purpose::NewCard, Some(o)) => format!("New card: {}", clip_to(&self.decks[o.idx].deck.name, 26)),
+            (Purpose::NewCard, None) => "New card".into(),
+            (Purpose::EditCard(_), _) => "Edit card".into(),
+        };
+        let top = s.header(&title);
+        let last = form.at + 1 == form.fields().len();
+        let bottom = s.footer(if last { "Enter save · F4 back" } else { "Enter next · ↑↓ side · F2 save · F4 back" });
+        let w = s.size().x;
+        let (small, reg) = (s.line_height(GlyphStyle::Small), s.line_height(GlyphStyle::Regular));
+        let rows = if form.fields().len() == 1 { 2 } else { 9 };
+        let mut y = top + 8;
+        for (i, (label, field)) in form.labels().iter().zip(form.fields()).enumerate() {
+            let here = i == form.at;
+            s.text_in(Point::new(10, y), Point::new(w - 10, y + small), GlyphStyle::Small, label);
+            y += small + 3;
+            let text = if here { field.display_with_cursor('|') } else { field.as_str().to_string() };
+            s.text_in(Point::new(12, y + 5), Point::new(w - 12, y + 5 + rows * reg), GlyphStyle::Regular, &text);
+            s.frame(Point::new(6, y), Point::new(w - 7, y + rows * reg + 9), if here { 2 } else { 1 });
+            y += rows * reg + 20;
+        }
+        if !form.note.is_empty() {
+            s.para(bottom - 2 * small - 2, bottom, GlyphStyle::Small, &form.note);
+        }
     }
 
     fn draw_transfer(&self) {
@@ -740,11 +1084,12 @@ impl App {
         let top = s.header("Help");
         let bottom = s.footer("Any key: close");
         let text = match self.view {
-            View::List => "Up/Down choose a deck\nEnter browse it\nR study cards that are due\nI import over the network\nM manage (export, delete)\nBackspace or F4 leave the app",
-            View::Browse => "Space or F2 flip\nLeft/Right or P/N previous/next\nF3 next\nS shuffle\nR study due cards\nBackspace or F4 back",
-            View::Study => "Space show the answer\nthen 1 again, 2 or Enter good, 3 easy\nBackspace or F4 end the session\nCards you miss come round again.",
+            View::List => "R study the cards that are due\nEnter look through the cards\nN make a new deck\nM manage: add, rename, turn, export, delete\nI import over the network\nUp/Down choose a deck\nBackspace or F4 leave the app",
+            View::Browse => "Space or F2 flip\nLeft/Right or P/N previous/next\nA add cards\nE edit this card\nX delete this card\nB ask with the backs, or the fronts\nS shuffle\nR study due cards\nBackspace or F4 back",
+            View::Study => "Space show the answer\nthen 1 again, 2 or Enter good, 3 easy\nT or F3 type your answers, F3 stop\nBackspace or F4 end the session\n\nCards you miss come round again. A typed answer is only compared: the grade is yours.",
             View::Summary => "Any key returns to the list.",
-            View::DeckMenu { .. } => "E export to a computer (needs a code)\nD delete the deck\nBackspace or F4 back",
+            View::DeckMenu { .. } => "A add cards\nN rename the deck\nB ask with the backs, or the fronts\nE export to a computer (needs a code)\nD delete the deck\nBackspace or F4 back",
+            View::Edit => "",
             View::Transfer => "Run the command shown on a computer on the same network.\nBackspace or F4 cancels and stops listening.",
         };
         s.para(top, bottom, GlyphStyle::Regular, text);
