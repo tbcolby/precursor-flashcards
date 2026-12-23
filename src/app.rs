@@ -2,9 +2,10 @@
 //! transfer handshake live in `flashcards-core`.
 
 use flashcards_core::answer::{self, Verdict};
+use flashcards_core::days::{weekday, Days};
 use flashcards_core::deck::{self, decode_legacy, Card, Deck, MAX_CARDS};
 use flashcards_core::form::{Form, Out, Purpose};
-use flashcards_core::sched::{coming, known, next_due_in, Grade, Session};
+use flashcards_core::sched::{coming, known, level, next_due_in, Grade, Session};
 use flashcards_core::tsv::{cards_to_tsv, parse_tsv, to_cards};
 use flashcards_core::xfer::{failure_text, one_time_code, MAX_IMPORT_BYTES, TIMEOUT_SECS};
 use flashcards_core::{is_record_key, shuffled_order, TextField};
@@ -13,15 +14,26 @@ use gam::menu::{PixelColor, Point};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
+use precursor_appkit::pump::Pump;
 use precursor_appkit::rng::Trng;
 use precursor_appkit::screen::Screen;
 use precursor_appkit::store::Store;
 
 use crate::net::{Kind, Transfer};
 
+#[path = "garden.rs"]
+mod garden;
+
 pub const DICT: &str = "flashcards";
 const DECK_PREFIX: &str = "deck.";
 const META_KEY: &str = "meta";
+const DAYS_KEY: &str = "days";
+/// Time between ticks while something isn't saved.
+pub const TICK_MS: usize = 500;
+/// Saved after this many ticks without a key.
+const SAVE_AFTER: u32 = 6;
+/// Bigger decks take a second or more to save: that waits for a pause.
+const BIG_DECK: usize = 100;
 const LEGACY_INDEX: &str = "_index";
 const DAY_MS: u64 = 86_400_000;
 
@@ -36,17 +48,6 @@ struct Entry {
     deck: Deck,
     /// Its schedule changed and isn't saved yet.
     dirty: bool,
-}
-
-/// `Store::write_bytes` deletes the old record first, so a write that fails
-/// (a full store) would lose the deck. Put the old one back if that happens.
-fn write_or_restore(store: &Store, key: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let old = store.read_bytes(key)?;
-    store.write_bytes(key, bytes).inspect_err(|_| {
-        if let Some(old) = old {
-            store.write_bytes(key, &old).ok();
-        }
-    })
 }
 
 fn days(n: u32) -> String {
@@ -66,13 +67,6 @@ fn clip_to(s: &str, max: usize) -> String {
         s.to_string()
     }
 }
-
-/// Text ending at the right margin, on a line that is already drawn.
-fn right(s: &Screen, y: isize, text: &str) {
-    s.text_right(Point::new(s.size().x - 12, y), 100, GlyphStyle::Regular, text);
-}
-
-const CHART_H: isize = 172;
 
 /// How well a deck is known, a bar for each step, and what comes up when.
 fn draw_known(s: &Screen, top: isize, deck: &Deck, today: Option<u32>) -> isize {
@@ -114,6 +108,8 @@ enum View {
     Transfer,
     /// Typing a card or a name.
     Edit,
+    /// What was studied each day.
+    Days,
 }
 
 /// The deck being reviewed.
@@ -156,6 +152,15 @@ pub struct App {
     delete_card: bool,
     /// Answers are typed while studying.
     typing: bool,
+    /// Cards studied per day.
+    days: Days,
+    /// False if a newer version keeps them: then they are left alone.
+    days_ours: bool,
+    days_dirty: bool,
+    /// Ticks while something isn't saved, so that a flat battery takes a few answers at most.
+    pump: Option<Pump>,
+    ticking: bool,
+    quiet: u32,
 }
 
 impl App {
@@ -179,6 +184,12 @@ impl App {
             form: None,
             delete_card: false,
             typing: false,
+            days: Days::default(),
+            days_ours: true,
+            days_dirty: false,
+            pump: None,
+            ticking: false,
+            quiet: 0,
         };
         app.reload();
         app
@@ -194,10 +205,15 @@ impl App {
     /// (Re)load the decks: at start and when the set of open PDDB bases changes.
     pub fn reload(&mut self) {
         self.save();
+        if !self.days_dirty {
+            let read = self.store.read_bytes(DAYS_KEY).ok().flatten().map_or(Some(Days::default()), |b| Days::from_bytes(&b));
+            self.days_ours = read.is_some();
+            self.days = read.unwrap_or_default();
+        }
         self.delete_card = false;
         // A form being typed stays open if its deck is still there.
         let editing = self.open.take().filter(|_| self.view == View::Edit).map(|o| self.decks[o.idx].key.clone());
-        if matches!(self.view, View::Browse | View::Study | View::Summary | View::DeckMenu { .. }) {
+        if matches!(self.view, View::Browse | View::Study | View::Summary | View::DeckMenu { .. } | View::Days) {
             self.view = View::List;
         }
         let keys = match self.store.keys() {
@@ -219,7 +235,14 @@ impl App {
                 return;
             }
         };
-        self.decks = loaded.items.into_iter().map(|(key, deck, _)| Entry { key, deck, dirty: false }).collect();
+        // What couldn't be saved a moment ago is newer than what was read.
+        let mut unsaved: Vec<Entry> = core::mem::take(&mut self.decks).into_iter().filter(|e| e.dirty).collect();
+        for (key, deck, _) in loaded.items {
+            match unsaved.iter().position(|e| e.key == key) {
+                Some(i) => self.decks.push(unsaved.swap_remove(i)),
+                None => self.decks.push(Entry { key, deck, dirty: false }),
+            }
+        }
         self.decks.sort_by(|a, b| a.deck.name.to_lowercase().cmp(&b.deck.name.to_lowercase()));
         if loaded.unreadable > 0 {
             self.status = format!("Left alone, couldn't be read: {} deck(s)", loaded.unreadable);
@@ -292,7 +315,7 @@ impl App {
     /// is tried again next time.
     pub fn save(&mut self) {
         for e in self.decks.iter_mut().filter(|e| e.dirty) {
-            match write_or_restore(&self.store, &e.key, &e.deck.to_bytes()) {
+            match self.store.write_bytes(&e.key, &e.deck.to_bytes()) {
                 Ok(()) => e.dirty = false,
                 Err(err) => {
                     log::error!("save failed: {:?}", err.kind());
@@ -302,20 +325,87 @@ impl App {
         }
     }
 
+    /// Studied days and everything else that isn't saved yet.
+    fn save_all(&mut self) {
+        self.save();
+        if self.days_dirty && self.days_ours {
+            match self.store.write_bytes(DAYS_KEY, &self.days.to_bytes()) {
+                Ok(()) => self.days_dirty = false,
+                Err(e) => log::error!("days not saved: {:?}", e.kind()),
+            }
+        }
+    }
+
+    /// With a pump, answers are saved in the next pause. Without one, after a sitting.
+    pub fn attach_pump(&mut self, pump: Pump) { self.pump = Some(pump); }
+
+    /// Tick only while something isn't saved.
+    fn update_pump(&mut self) {
+        let want = self.decks.iter().any(|e| e.dirty) || (self.days_dirty && self.days_ours);
+        if let Some(p) = self.pump.as_ref().filter(|_| want != self.ticking) {
+            if want {
+                p.run();
+            } else {
+                p.stop();
+            }
+            self.ticking = want;
+        }
+    }
+
+    /// Returns true if there is something to say.
+    pub fn tick(&mut self) -> bool {
+        self.quiet += 1;
+        // Between sittings there is no need to wait.
+        // A big deck takes seconds to save, so that wants a longer pause.
+        let unsaved: usize = self.decks.iter().filter(|e| e.dirty).map(|e| e.deck.cards.len()).sum();
+        let wait = if matches!(self.view, View::Study | View::Edit) { SAVE_AFTER + (unsaved / 25) as u32 } else { 1 };
+        if self.quiet < wait {
+            return false;
+        }
+        self.quiet = 0;
+        self.save_all();
+        self.update_pump();
+        !self.status.is_empty()
+    }
+
+    /// Save now, or as soon as the screen is drawn if there is a pump.
+    fn save_soon(&mut self) {
+        if self.pump.is_none() {
+            self.save_all();
+        }
+    }
+
     /// Called before the app hands focus back: stop any listener and save.
     pub fn leaving(&mut self) {
         self.cancel_transfer();
-        self.save();
+        self.background();
+    }
+
+    /// Something else is on the screen now.
+    pub fn background(&mut self) {
+        self.save_all();
+        if let Some(p) = &self.pump {
+            p.stop();
+        }
+        self.ticking = false;
     }
 
     // ------------------------------------------------------------------ input
 
     pub fn on_foreground(&mut self) {
         self.screen.refresh_size();
+        self.update_pump();
         self.draw();
     }
 
     pub fn on_key(&mut self, key: Key) -> Action {
+        self.quiet = 0;
+        let action = self.key(key);
+        self.update_pump();
+        action
+    }
+
+    fn key(&mut self, key: Key) -> Action {
         if self.help {
             self.help = false; // any key closes help
             return Action::Stay;
@@ -329,7 +419,12 @@ impl App {
             View::List => return self.list_key(key),
             View::Browse => self.browse_key(key),
             View::Study => self.study_key(key),
+            View::Summary if matches!(key, Key::Char('r' | 'R')) => {
+                self.save_soon();
+                self.start_study();
+            }
             View::Summary => self.close_deck(),
+            View::Days => self.view = View::List,
             View::DeckMenu { confirm_delete } => self.menu_key(key, confirm_delete),
             View::Transfer => self.transfer_key(key),
             View::Edit => self.edit_key(key),
@@ -353,6 +448,7 @@ impl App {
                 }
             }
             Key::Char('n') | Key::Char('N') => self.edit(Form::name(Purpose::NewDeck, "")),
+            Key::Char('p') | Key::Char('P') => self.view = View::Days,
             _ => {}
         }
         Action::Stay
@@ -374,7 +470,7 @@ impl App {
     }
 
     fn close_deck(&mut self) {
-        self.save();
+        self.save_soon();
         self.open = None;
         self.view = View::List;
     }
@@ -542,7 +638,9 @@ impl App {
             }
         }
         let n = entry.deck.cards.len();
-        self.save();
+        if n <= BIG_DECK || self.pump.is_none() {
+            self.save();
+        }
         match purpose {
             Purpose::RenameDeck => {
                 self.form = None;
@@ -616,7 +714,7 @@ impl App {
         if key.is_back() || key == Key::Char('q') {
             // end the session early; what was graded is kept, and summed up
             if self.open.as_ref().and_then(|o| o.session.as_ref()).is_some_and(|s| s.reviewed() > 0) {
-                self.save();
+                self.save_soon();
                 self.view = View::Summary;
                 return;
             }
@@ -654,8 +752,11 @@ impl App {
         self.decks[o.idx].dirty = true;
         o.flipped = false;
         o.typed.clear();
-        if session.current().is_none() {
-            self.save();
+        let over = session.current().is_none();
+        self.days.add(today, grade != Grade::Again);
+        self.days_dirty = true;
+        if over {
+            self.save_soon();
             self.view = View::Summary;
         }
     }
@@ -817,6 +918,7 @@ impl App {
                 View::DeckMenu { confirm_delete } => self.draw_menu(confirm_delete),
                 View::Transfer => self.draw_transfer(),
                 View::Edit => self.draw_edit(),
+                View::Days => self.draw_days(),
             }
         }
         self.screen.flush();
@@ -832,36 +934,146 @@ impl App {
         let today = self.today();
         let s = &self.screen;
         let top = s.header("Flashcards");
-        let bottom = s.footer("R study · Enter cards · N new · M manage · F1 help");
+        let bottom = s.footer("R study · Enter cards · N new · P progress · F1 help");
+        let w = s.size().x;
+        let small = s.line_height(GlyphStyle::Small);
         if self.decks.is_empty() {
-            s.para(top, bottom, GlyphStyle::Regular, "No decks yet.\n\nN makes one here, card by card.\nI brings one in from a computer.");
-        } else {
-            let items: Vec<String> = self.decks.iter().map(|e| clip_to(&e.deck.name, 30)).collect();
-            let split = bottom - CHART_H - 40;
-            self.visible_rows = s.list(top, split, &items, &self.list).max(1);
-            let row_h = s.line_height(GlyphStyle::Regular) + 4;
-            for (row, i) in self.list.visible_range(items.len(), self.visible_rows).enumerate() {
-                let d = &self.decks[i].deck;
-                let text = match today.map(|t| d.due_count(t)) {
-                    _ if d.cards.is_empty() => "empty".into(),
-                    Some(0) => "done".into(),
-                    Some(n) => format!("{n} due"),
-                    None => cards(d.cards.len()),
-                };
-                right(s, top + row as isize * row_h + 2, &text);
+            let reg = s.line_height(GlyphStyle::Regular);
+            garden::draw(s, top + 40, top + 180, &[0, 1, 2, 3, 4, 5, 6]);
+            let mut y = top + 210;
+            for (style, text) in [(GlyphStyle::Bold, "Nothing planted yet"), (GlyphStyle::Regular, "N makes a deck here, card by card."), (GlyphStyle::Regular, "I brings one in from a computer.")] {
+                s.text_centered(Point::new(8, y), Point::new(w - 8, y + reg), style, text);
+                y += reg + 8;
             }
-            if let Some(e) = self.decks.get(self.list.selected) {
-                draw_known(s, split, &e.deck, today);
-            }
+            return self.status_line(bottom);
         }
-        if self.status.is_empty() {
-            if let Some(t) = today {
-                let due: usize = self.decks.iter().map(|e| e.deck.due_count(t)).sum();
-                let text = if due == 0 { "All done for today.".into() } else { format!("{} to study today. R starts the marked deck.", cards(due)) };
-                s.para(bottom - 20, bottom, GlyphStyle::Small, &text);
-            }
+        let items: Vec<String> = self.decks.iter().map(|e| clip_to(&e.deck.name, 26)).collect();
+        let split = bottom - 236;
+        self.visible_rows = s.list(top, split, &items, &self.list).max(1);
+        let row_h = s.line_height(GlyphStyle::Regular) + 4;
+        for (row, i) in self.list.visible_range(items.len(), self.visible_rows).enumerate() {
+            let d = &self.decks[i].deck;
+            let text = match today.map(|t| d.waiting(t)) {
+                _ if d.cards.is_empty() => "empty".into(),
+                Some((0, 0)) => "done".into(),
+                Some((due, 0)) => format!("{due} due"),
+                Some((0, new)) => format!("{new} new"),
+                Some((due, new)) => format!("{due} due, {new} new"),
+                None => cards(d.cards.len()),
+            };
+            s.text_right(Point::new(w - 12, top + row as isize * row_h + 2), 130, GlyphStyle::Regular, &text);
         }
-        self.status_line(bottom);
+        let said = bottom - 2 * small - 10;
+        if let Some(e) = self.decks.get(self.list.selected) {
+            s.line(Point::new(6, split + 2), Point::new(w - 7, split + 2));
+            let levels: Vec<u8> = e.deck.cards.iter().map(|c| level(&c.state)).collect();
+            let each = garden::draw(s, split + 8 + small, said - 4, &levels);
+            let known = levels.iter().filter(|l| **l >= 4).count();
+            let text = match each {
+                _ if levels.is_empty() => "Nothing planted here yet. Enter adds a card.".to_string(),
+                1 => format!("{known} of {} known for a week or more", levels.len()),
+                n => format!("{known} of {} known for a week or more. A plant is {n} cards.", levels.len()),
+            };
+            s.text_in(Point::new(6, split + 6), Point::new(w - 6, split + 6 + small), GlyphStyle::Small, &text);
+        }
+        if !self.status.is_empty() {
+            return self.status_line(bottom);
+        }
+        if let Some(t) = today {
+            let (due, new) = self.decks.iter().map(|e| e.deck.waiting(t)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            let (streak, studied) = (self.days.streak(t), self.days.on(t) > 0);
+            let row = match (streak, studied) {
+                (0, _) => "Every day a little, and they grow.".to_string(),
+                (n, true) => format!("Today is done. {} in a row.", days(n)),
+                (n, false) => format!("{} in a row. Today is still open.", days(n)),
+            };
+            let todo = match (due, new) {
+                (0, 0) => {
+                    let states: Vec<_> = self.decks.iter().flat_map(|e| e.deck.states()).collect();
+                    match next_due_in(&states, t) {
+                        Some(1) => format!("All done. Tomorrow: {}.", cards(coming::<2>(&states, t)[1])),
+                        Some(d) => format!("All done. The next card comes in {}.", days(d)),
+                        None => "All done.".into(),
+                    }
+                }
+                (0, n) => format!("{} to meet. R starts the marked deck.", cards(n)),
+                (n, _) => format!("{} to see again. R starts the marked deck.", cards(n)),
+            };
+            s.text(said + 2, GlyphStyle::Small, &row);
+            s.text(said + 6 + small, GlyphStyle::Small, &todo);
+        }
+    }
+
+    /// What was studied, day by day, and what is coming.
+    fn draw_days(&mut self) {
+        let today = self.today();
+        let s = &self.screen;
+        let top = s.header("Your progress");
+        let bottom = s.footer("Any key: back to the decks");
+        let Some(today) = today else {
+            s.para(top + 8, bottom, GlyphStyle::Regular, "Set the device clock, and this shows what you study each day.");
+            return;
+        };
+        let w = s.size().x;
+        let (small, reg) = (s.line_height(GlyphStyle::Small), s.line_height(GlyphStyle::Regular));
+        let streak = self.days.streak(today);
+        let big = s.line_height(GlyphStyle::ExtraLarge);
+        s.text_centered(Point::new(8, top + 8), Point::new(w - 8, top + 8 + big), GlyphStyle::ExtraLarge, &days(streak).replace("today", "0 days"));
+        let mut y = top + 10 + big;
+        let longest = self.days.longest();
+        let text = match streak {
+            0 => "One card makes it a first day.".to_string(),
+            n if n < longest => format!("in a row. Your longest is {}.", days(longest)),
+            _ => "in a row, your longest so far".to_string(),
+        };
+        s.text_centered(Point::new(8, y), Point::new(w - 8, y + reg), GlyphStyle::Regular, &text);
+        y += reg + 12;
+        // A column for each week, Monday on top. The more cards, the bigger the square.
+        const WEEKS: isize = 17;
+        const CELL: isize = 16;
+        let (x0, y0) = (52, y);
+        for (row, name) in ["Mon", "", "Wed", "", "Fri", "", "Sun"].iter().enumerate() {
+            s.text_in(Point::new(10, y0 + row as isize * CELL + 1), Point::new(x0 - 2, y0 + row as isize * CELL + 1 + small), GlyphStyle::Small, name);
+        }
+        let monday = today as isize - weekday(today) as isize - (WEEKS - 1) * 7;
+        let squares = (monday.max(0)..=today as isize).map(|day| {
+            let i = day - monday;
+            let (cx, cy) = (x0 + i / 7 * CELL + CELL / 2, y0 + i % 7 * CELL + CELL / 2);
+            let r = match self.days.on(day as u32) {
+                0 => 0,
+                1..=5 => 2,
+                6..=15 => 4,
+                16..=30 => 5,
+                _ => 6,
+            };
+            (Point::new(cx - r, cy - r), Point::new(cx + r, cy + r))
+        });
+        s.fill_rects(squares, PixelColor::Dark);
+        let (cx, cy) = (x0 + (WEEKS - 1) * CELL, y0 + weekday(today) as isize * CELL);
+        s.frame(Point::new(cx, cy), Point::new(cx + CELL, cy + CELL), 1);
+        y = y0 + 7 * CELL + 6;
+        let (n, right) = self.days.sum(today, 7);
+        let week = if n == 0 { "Nothing in the last seven days yet.".into() } else { format!("Last seven days: {}, {}% right", cards(n as usize), right as u64 * 100 / n as u64) };
+        s.text(y, GlyphStyle::Small, &week);
+        y += small + 10;
+        // The two weeks ahead.
+        let states: Vec<_> = self.decks.iter().flat_map(|e| e.deck.states()).filter(|c| !c.is_new()).collect();
+        let ahead = coming::<14>(&states, today);
+        s.line(Point::new(6, y), Point::new(w - 7, y));
+        s.text(y + 5, GlyphStyle::Small, "Coming up, from today");
+        let (floor, ceiling) = (bottom - small - 6, y + 2 * small + 10);
+        let most = ahead.iter().copied().max().unwrap_or(0).max(5) as isize;
+        let step = (w - 20) / 14;
+        for (i, n) in ahead.iter().enumerate() {
+            let x = 10 + i as isize * step;
+            let h = (floor - ceiling) * *n as isize / most;
+            s.fill(Point::new(x + 1, floor - h), Point::new(x + step - 4, floor), PixelColor::Dark);
+            if *n > 0 {
+                s.text_centered(Point::new(x - 2, floor - h - small - 1), Point::new(x + step - 1, floor - h - 1), GlyphStyle::Small, &n.to_string());
+            }
+            let day = ["M", "T", "W", "T", "F", "S", "S"][weekday(today + i as u32) as usize];
+            s.text_centered(Point::new(x - 2, floor + 3), Point::new(x + step - 1, floor + 3 + small), GlyphStyle::Small, day);
+        }
     }
 
     fn draw_card(&self) {
@@ -964,35 +1176,72 @@ impl App {
         let s = &self.screen;
         let Some(o) = self.open.as_ref() else { return };
         let Some(sess) = &o.session else { return };
-        let states = self.decks[o.idx].deck.states();
-        let top = s.header(if sess.current().is_none() { "Session complete" } else { "Session ended" });
-        let bottom = s.footer("Any key: back to the decks");
+        let deck = &self.decks[o.idx].deck;
+        let states = deck.states();
+        let top = s.header(&clip_to(&deck.name, 36));
+        let (due, new) = deck.waiting(today);
+        let bottom = s.footer(if due + new > 0 { "R go on · any other key: back to the decks" } else { "Any key: back to the decks" });
         let w = s.size().x;
-        let big = s.line_height(GlyphStyle::ExtraLarge);
-        let first_time = sess.first_time;
-        let mut y = top + 24;
+        let small = s.line_height(GlyphStyle::Small);
+        let mut y = top + 12;
         let line = |y: &mut isize, style: GlyphStyle, text: &str| {
             let h = s.line_height(style);
             s.text_centered(Point::new(8, *y), Point::new(w - 8, *y + h), style, text);
-            *y += h + 6;
+            *y += h + 4;
         };
-        line(&mut y, GlyphStyle::Regular, &deck::clean_name(&self.decks[o.idx].deck.name));
-        y += big / 2;
         let done = sess.total - sess.remaining();
-        line(&mut y, GlyphStyle::ExtraLarge, &format!("{done} of {}", sess.total));
-        line(&mut y, GlyphStyle::Regular, "cards done");
-        y += big / 2;
-        line(&mut y, GlyphStyle::Regular, &format!("{first_time} right first time"));
-        line(&mut y, GlyphStyle::Regular, &format!("Again {}   Good {}   Easy {}", sess.again, sess.good, sess.easy));
-        y += big / 2;
-        let due = states.iter().filter(|c| c.is_due(today)).count();
+        let all = sess.first_time == sess.total;
+        line(&mut y, GlyphStyle::ExtraLarge, &if all { format!("All {done}!") } else { format!("{done} of {}", sess.total) });
+        line(&mut y, GlyphStyle::Regular, &if all { "right first time".into() } else { format!("cards done, {} right first time", sess.first_time) });
+        y += 6;
+        let levels: Vec<u8> = states.iter().map(level).collect();
+        garden::draw(s, y, y + 148, &levels);
+        y += 158;
+        // The last seven days, today last.
+        let cell = 34;
+        let x0 = (w - 7 * cell) / 2;
+        for i in 0..7u32 {
+            let Some(day) = today.checked_sub(6 - i) else { continue };
+            let c = Point::new(x0 + i as isize * cell + cell / 2, y + 12);
+            let a = Point::new(c.x - 11, c.y - 11);
+            let b = Point::new(c.x + 11, c.y + 11);
+            if self.days.on(day) > 0 {
+                s.fill(a, b, PixelColor::Dark);
+                // A tick.
+                let tick = (0..5).map(|i| (c.x - 6 + i, c.y + i)).chain((0..9).map(|i| (c.x - 2 + i, c.y + 4 - i)));
+                s.fill_rects(tick.map(|(x, y)| (Point::new(x, y - 1), Point::new(x + 1, y + 1))), PixelColor::Light);
+            } else {
+                s.frame(a, b, 1);
+            }
+            let name = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][weekday(day) as usize];
+            s.text_centered(Point::new(c.x - cell / 2, y + 26), Point::new(c.x + cell / 2, y + 26 + small), GlyphStyle::Small, name);
+        }
+        y += 32 + small;
+        let streak = self.days.streak(today);
+        if streak > 1 {
+            line(&mut y, GlyphStyle::Bold, &format!("{} in a row", days(streak)));
+        }
         let next = match next_due_in(&states, today) {
-            _ if due > 0 => format!("{} still to do today", cards(due)),
-            Some(d) => format!("Next card due in {}", days(d)),
+            _ if due + new > 0 => format!("{} more when you like", cards(due + new)),
+            Some(1) => format!("Tomorrow: {}", cards(coming::<2>(&states, today)[1])),
+            Some(d) => format!("The next card comes in {}", days(d)),
             None => "Nothing else is scheduled".into(),
         };
-        line(&mut y, GlyphStyle::Bold, &next);
-        self.status_line(bottom);
+        line(&mut y, GlyphStyle::Regular, &next);
+        if !self.status.is_empty() {
+            return self.status_line(bottom);
+        }
+        let missed: Vec<String> = sess.missed.iter().filter_map(|i| deck.cards.get(*i)).map(|c| clip_to(deck.sides(c).0, 44)).collect();
+        if !missed.is_empty() {
+            y += 6;
+            s.line(Point::new(6, y), Point::new(w - 7, y));
+            y += 5;
+            let fit = ((bottom - y) / (small + 2) - 1).max(0) as usize;
+            for text in std::iter::once("These slipped:").chain(missed.iter().map(String::as_str).take(fit)) {
+                s.text(y, GlyphStyle::Small, text);
+                y += small + 2;
+            }
+        }
     }
 
     fn draw_menu(&mut self, confirm: bool) {
@@ -1078,10 +1327,11 @@ impl App {
         let top = s.header("Help");
         let bottom = s.footer("Any key: close");
         let text = match self.view {
-            View::List => "R study the cards that are due\nEnter look through the cards\nN make a new deck\nM manage: add, rename, turn, export, delete\nI import over the network\nUp/Down choose a deck\nBackspace or F4 leave the app",
+            View::List => "R study: twenty cards at most, ten of them new\nP your progress, day by day\nEnter look through the cards\nN make a new deck\nM manage: add, rename, turn, export, delete\nI import over the network\nUp/Down choose a deck\nBackspace or F4 leave the app",
             View::Browse => "Space or F2 flip\nLeft/Right or P/N previous/next\nA add cards\nE edit this card\nX delete this card\nB ask with the backs, or the fronts\nS shuffle\nR study due cards\nBackspace or F4 back",
             View::Study => "Space show the answer\nthen 1 again, 2 or Enter good, 3 easy\nT or F3 type your answers, F3 stop\nBackspace or F4 end the session\n\nCards you miss come round again. A typed answer is only compared: the grade is yours.",
-            View::Summary => "Any key returns to the list.",
+            View::Summary => "R goes on with this deck. Any other key returns to the list.",
+            View::Days => "Each square is a day, bigger the more you studied. The bars are the cards that come back in the next two weeks.",
             View::DeckMenu { .. } => "A add cards\nN rename the deck\nB ask with the backs, or the fronts\nE export to a computer (needs a code)\nD delete the deck\nBackspace or F4 back",
             View::Edit => "",
             View::Transfer => "Run the command shown on a computer on the same network.\nBackspace or F4 cancels and stops listening.",

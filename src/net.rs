@@ -4,10 +4,10 @@
 //! device's screen, ends after `TIMEOUT_SECS`, and can be cancelled at any moment.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flashcards_core::xfer::{
     handshake, Handshake, EXPORT_PORT, IMPORT_PORT, MAX_ATTEMPTS, MAX_IMPORT_BYTES, TIMEOUT_SECS,
@@ -16,9 +16,10 @@ use flashcards_core::xfer::{
 const RUNNING: usize = 0;
 const CANCELLED: usize = 2;
 const TIMED_OUT: usize = 3;
-const DONE: usize = 9;
-/// Reads wake this often to notice a cancel or the deadline.
-const POLL: Duration = Duration::from_secs(2);
+/// Waiting for a client looks this often for a cancel or the deadline...
+const POLL: Duration = Duration::from_millis(200);
+/// ... and reading from one this often.
+const READ_POLL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -50,42 +51,20 @@ impl Transfer {
         let (flag, slot, c) = (stop.clone(), payload.clone(), code.clone());
         std::thread::spawn(move || {
             let result = serve(kind, &c, &content, &flag, &slot);
-            flag.store(DONE, Ordering::SeqCst); // the deadline thread then does nothing
             let (ok, value) = match result {
                 Ok(n) => (1, n),
                 Err(code) => (0, code),
             };
             xous::send_message(cid, xous::Message::new_scalar(opcode, id, ok, value, 0)).ok();
         });
-        let (flag, port) = (stop.clone(), Transfer::port(kind));
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(TIMEOUT_SECS));
-            if flag.compare_exchange(RUNNING, TIMED_OUT, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                wake(port);
-            }
-        });
         Transfer { kind, id, code, stop, payload }
     }
 
-    /// Stop listening. The worker unblocks within a moment and exits.
-    pub fn cancel(&self) {
-        if self.stop.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            wake(Transfer::port(self.kind));
-        }
-    }
+    /// Stop listening. The worker sees it within a moment, network or not.
+    pub fn cancel(&self) { self.stop.store(CANCELLED, Ordering::SeqCst); }
 
     /// The received bytes of a finished import.
     pub fn take_payload(&self) -> Option<Vec<u8>> { self.payload.lock().ok().and_then(|mut p| p.take()) }
-}
-
-/// Wake a blocking `accept` by connecting to ourselves.
-fn wake(port: u16) { TcpStream::connect(("127.0.0.1", port)).ok(); }
-
-fn stopped(stop: &AtomicUsize) -> Option<usize> {
-    match stop.load(Ordering::SeqCst) {
-        RUNNING => None,
-        reason => Some(reason),
-    }
 }
 
 /// Returns bytes transferred, or a failure code for `xfer::failure_text`.
@@ -96,23 +75,43 @@ fn serve(
     stop: &AtomicUsize,
     slot: &Mutex<Option<Vec<u8>>>,
 ) -> Result<usize, usize> {
-    let listener = TcpListener::bind(("0.0.0.0", Transfer::port(kind))).map_err(|e| {
-        log::warn!("transfer: bind failed: {:?}", e);
-        1usize
-    })?;
+    let end = Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+    let stopped = || match stop.load(Ordering::SeqCst) {
+        RUNNING if Instant::now() >= end => Some(TIMED_OUT),
+        RUNNING => None,
+        reason => Some(reason),
+    };
+    let bind = || TcpListener::bind(("0.0.0.0", Transfer::port(kind)));
+    // The transfer before this one may need a moment to let go of the port.
+    let listener = bind()
+        .or_else(|_| {
+            std::thread::sleep(3 * POLL);
+            bind()
+        })
+        .map_err(|e| {
+            log::warn!("transfer: bind failed: {:?}", e);
+            1usize
+        })?;
+    listener.set_nonblocking(true).map_err(|_| 1usize)?;
     let mut attempts = 0;
     loop {
-        let accepted = listener.accept();
-        if let Some(reason) = stopped(stop) {
+        if let Some(reason) = stopped() {
             return Err(reason);
         }
-        let Ok((mut stream, peer)) = accepted else { return Err(4) };
-        stream.set_read_timeout(Some(POLL)).ok();
+        let (mut stream, peer) = match listener.accept() {
+            Ok(client) => client,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(POLL);
+                continue;
+            }
+            Err(_) => return Err(4),
+        };
+        stream.set_read_timeout(Some(READ_POLL)).ok();
         let mut buf: Vec<u8> = Vec::new();
         let mut body_start = None;
         let mut chunk = [0u8; 1024];
         loop {
-            if let Some(reason) = stopped(stop) {
+            if let Some(reason) = stopped() {
                 return Err(reason);
             }
             match stream.read(&mut chunk) {
@@ -138,7 +137,6 @@ fn serve(
             attempts += 1;
             log::warn!("transfer: rejected a client ({attempts}/{MAX_ATTEMPTS})");
             if attempts >= MAX_ATTEMPTS {
-                stop.store(CANCELLED, Ordering::SeqCst);
                 return Err(5);
             }
             continue;

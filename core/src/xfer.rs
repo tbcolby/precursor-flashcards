@@ -126,6 +126,6 @@ mod tests {
     fn failure_texts() {
         assert_eq!(failure_text(2), "cancelled");
         assert_eq!(failure_text(77), "unknown error");
-        assert!(MAX_CODE_LINE >= 8);
+        const { assert!(MAX_CODE_LINE >= 8) };
     }
 }

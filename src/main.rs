@@ -9,7 +9,7 @@ mod app;
 mod net;
 
 use num_traits::{FromPrimitive, ToPrimitive};
-use precursor_appkit::{app as kit, keys, rng, store};
+use precursor_appkit::{app as kit, keys, pump, rng, store};
 
 /// xous-names server name. Any unique string; NOT the GAM app name.
 const SERVER_NAME: &str = "_Flashcards_";
@@ -22,7 +22,21 @@ pub(crate) enum AppOp {
     BasisChanged,
     /// From a transfer worker: arg1 = transfer id, arg2 = 1 ok / 0 failed, arg3 = bytes or failure code.
     XferDone,
+    /// Blocking scalar from the pump; answered with `pump::ack`.
+    Tick,
     Quit,
+}
+
+/// An app gets 512 KB. A full deck can take 300, and as much again while it is
+/// saved. Ask for as much as the chat apps in xous-core do.
+fn more_memory() {
+    const WANTED: usize = 2 * 1024 * 1024;
+    let limit = xous::Limits::HeapMaximum as usize;
+    if let Ok(xous::Result::Scalar2(1, now)) = xous::rsyscall(xous::SysCall::AdjustProcessLimit(limit, 0, WANTED)) {
+        if xous::rsyscall(xous::SysCall::AdjustProcessLimit(limit, now, WANTED)).is_err() {
+            log::warn!("no extra memory; very large decks may not fit");
+        }
+    }
 }
 
 fn main() -> ! {
@@ -52,9 +66,12 @@ fn main() -> ! {
     let store = store::Store::open(app::DICT);
     store::watch_bases(xous::connect(sid).unwrap(), AppOp::BasisChanged.to_usize().unwrap());
 
-    // No pump: nothing animates, and no listener exists until the user starts a transfer.
+    more_memory();
+    // No listener exists until the user starts a transfer.
     let self_cid = xous::connect(sid).unwrap();
     let mut app = app::App::new(reg.screen.buffered(), store, trng, self_cid, AppOp::XferDone.to_usize().unwrap());
+    // It ticks only while an answer isn't saved.
+    app.attach_pump(pump::Pump::spawn(self_cid, AppOp::Tick.to_usize().unwrap(), app::TICK_MS));
     let mut foreground = true;
 
     loop {
@@ -83,7 +100,7 @@ fn main() -> ! {
                     }
                     gam::FocusState::Background => {
                         foreground = false;
-                        app.save();
+                        app.background();
                     }
                 }
             }),
@@ -99,6 +116,12 @@ fn main() -> ! {
                     app.draw();
                 }
             }),
+            Some(AppOp::Tick) => {
+                if app.tick() && foreground {
+                    app.draw();
+                }
+                pump::ack(&msg);
+            }
             Some(AppOp::Quit) => break,
             None => log::warn!("unknown opcode {:?}", msg.body.id()),
         }

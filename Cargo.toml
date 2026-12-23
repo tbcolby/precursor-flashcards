@@ -1,6 +1,6 @@
 [package]
 name = "flashcards"
-version = "0.2.0"
+version = "0.4.0"
 authors = ["Tyler Colby"]
 edition = "2021"
 description = "Spaced-repetition flashcards for Precursor with TSV import and export over the LAN"

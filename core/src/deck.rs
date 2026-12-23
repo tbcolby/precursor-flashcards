@@ -115,6 +115,9 @@ impl Deck {
         }
     }
 
+    /// Cards due that were seen before, and cards never seen.
+    pub fn waiting(&self, today: u32) -> (usize, usize) { crate::sched::waiting(self.cards.iter().map(|c| c.state), today) }
+
     pub fn due_count(&self, today: u32) -> usize { self.cards.iter().filter(|c| c.state.is_due(today)).count() }
 }
 

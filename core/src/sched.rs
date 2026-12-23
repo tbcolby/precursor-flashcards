@@ -77,11 +77,24 @@ pub fn next_due_in(states: &[CardState], today: u32) -> Option<u32> {
     states.iter().filter(|s| !s.is_due(today)).map(|s| s.due - today).min()
 }
 
+/// Cards in one sitting at most. A new deck of 500 isn't 500 cards to do today.
+pub const SITTING: usize = 20;
+/// Of those, cards never seen before.
+pub const NEW_IN_SITTING: usize = 10;
+
+/// What waits today: cards seen before that are due, and cards never seen.
+pub fn waiting(states: impl Iterator<Item = CardState>, today: u32) -> (usize, usize) {
+    states.filter(|s| s.is_due(today)).fold((0, 0), |(old, new), s| if s.is_new() { (old, new + 1) } else { (old + 1, new) })
+}
+
+/// How well one card is known: 0 never seen, 1 missed, then 2 to 6 by its wait.
+pub fn level(s: &CardState) -> u8 { if s.is_new() { 0 } else { 1 + s.box_.min(MAX_BOX) } }
+
 /// Cards never seen, then cards in each box: how well a deck is known.
 pub fn known(states: &[CardState]) -> [usize; INTERVALS.len() + 1] {
     let mut out = [0; INTERVALS.len() + 1];
     for s in states {
-        out[if s.is_new() { 0 } else { 1 + s.box_.min(MAX_BOX) as usize }] += 1;
+        out[level(s) as usize] += 1;
     }
     out
 }
@@ -110,16 +123,25 @@ pub struct Session {
     pub easy: usize,
     /// Cards answered right without a miss this session.
     pub first_time: usize,
-    missed: Vec<usize>,
+    /// Cards missed, each once.
+    pub missed: Vec<usize>,
 }
 
 impl Session {
-    /// Due cards in random order. `Ok(None)` if nothing is due. A failed shuffle starts nothing.
+    /// Due cards in random order, those seen before first; at most [`SITTING`] with
+    /// [`NEW_IN_SITTING`] new ones. `Ok(None)` if nothing is due. A failed shuffle starts nothing.
     pub fn start<E: Entropy + ?Sized>(states: &[CardState], today: u32, e: &mut E) -> Result<Option<Session>, EntropyError> {
         let mut due: Vec<usize> = (0..states.len()).filter(|&i| states[i].is_due(today)).collect();
         if due.is_empty() {
             return Ok(None);
         }
+        shuffle(e, &mut due)?;
+        let (mut old, mut new): (Vec<usize>, Vec<usize>) = due.into_iter().partition(|&i| !states[i].is_new());
+        old.truncate(SITTING);
+        new.truncate(NEW_IN_SITTING.min(SITTING - old.len()));
+        // Mixed again, so that the new ones don't all come at the end.
+        let mut due = old;
+        due.append(&mut new);
         shuffle(e, &mut due)?;
         Ok(Some(Session { total: due.len(), queue: due.into(), again: 0, good: 0, easy: 0, first_time: 0, missed: Vec::new() }))
     }
@@ -138,7 +160,9 @@ impl Session {
             s.apply(grade, today);
         }
         if grade == Grade::Again {
-            self.missed.push(i);
+            if !self.missed.contains(&i) {
+                self.missed.push(i);
+            }
         } else if !self.missed.contains(&i) {
             self.first_time += 1;
         }
@@ -259,6 +283,23 @@ mod tests {
         assert!(states[first].due > 10, "after Easy it is scheduled out");
         sess.grade(&mut states, Grade::Good, 10); // over: nothing happens
         assert_eq!(sess.reviewed(), 3);
+    }
+
+    #[test]
+    fn a_sitting_is_not_the_whole_deck() {
+        let mut states = vec![CardState::default(); 100];
+        assert_eq!(Session::start(&states, 10, &mut XorShift(3)).unwrap().unwrap().total, NEW_IN_SITTING);
+        for s in &mut states[..15] {
+            *s = CardState { box_: 1, due: 5, reviews: 1, lapses: 0 };
+        }
+        assert_eq!(waiting(states.iter().copied(), 10), (15, 85));
+        let mut sess = Session::start(&states, 10, &mut XorShift(3)).unwrap().unwrap();
+        assert_eq!(sess.total, SITTING);
+        for _ in 0..SITTING {
+            sess.grade(&mut states, Grade::Good, 10);
+        }
+        assert_eq!(waiting(states.iter().copied(), 10), (0, 80), "what was due comes before what is new");
+        assert_eq!(states.iter().map(level).filter(|l| *l == 2).count(), 5);
     }
 
     #[test]
