@@ -4,3 +4,4 @@ screenshots/
 *.swp
 *~
 .DS_Store
+target/

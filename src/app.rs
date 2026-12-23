@@ -8,9 +8,8 @@ use flashcards_core::sched::{coming, known, next_due_in, Grade, Session};
 use flashcards_core::tsv::{cards_to_tsv, parse_tsv, to_cards};
 use flashcards_core::xfer::{failure_text, one_time_code, MAX_IMPORT_BYTES, TIMEOUT_SECS};
 use flashcards_core::{is_record_key, shuffled_order, TextField};
-use core::fmt::Write;
 
-use gam::menu::{PixelColor, Point, TextBounds, TextView};
+use gam::menu::{PixelColor, Point};
 use gam::GlyphStyle;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -70,13 +69,7 @@ fn clip_to(s: &str, max: usize) -> String {
 
 /// Text ending at the right margin, on a line that is already drawn.
 fn right(s: &Screen, y: isize, text: &str) {
-    let mut tv = TextView::new(s.gid(), TextBounds::GrowableFromTr(Point::new(s.size().x - 12, y), 100));
-    tv.style = GlyphStyle::Regular;
-    tv.clear_area = false;
-    tv.draw_border = false;
-    tv.margin = Point::new(0, 0);
-    write!(tv.text, "{text}").ok();
-    s.gam().post_textview(&mut tv).ok();
+    s.text_right(Point::new(s.size().x - 12, y), 100, GlyphStyle::Regular, text);
 }
 
 const CHART_H: isize = 172;
