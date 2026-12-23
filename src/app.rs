@@ -131,6 +131,8 @@ impl Open {
 }
 
 pub struct App {
+    /// The decks couldn't be read, which is not the same as there being none.
+    unlisted: bool,
     screen: Screen,
     store: Store,
     trng: Trng,
@@ -166,6 +168,7 @@ pub struct App {
 impl App {
     pub fn new(screen: Screen, store: Store, trng: Trng, self_cid: xous::CID, xfer_op: usize) -> Self {
         let mut app = Self {
+            unlisted: false,
             screen,
             store,
             trng,
@@ -206,7 +209,10 @@ impl App {
     pub fn reload(&mut self) {
         self.save();
         if !self.days_dirty {
-            let read = self.store.read_bytes(DAYS_KEY).ok().flatten().map_or(Some(Days::default()), |b| Days::from_bytes(&b));
+            let read = match self.store.read_bytes(DAYS_KEY) {
+                Ok(b) => b.map_or(Some(Days::default()), |b| Days::from_bytes(&b)),
+                Err(_) => None,
+            };
             self.days_ours = read.is_some();
             self.days = read.unwrap_or_default();
         }
@@ -220,8 +226,7 @@ impl App {
             Ok(k) => k,
             Err(e) => {
                 log::error!("couldn't list keys: {:?}", e.kind());
-                self.status = "Couldn't read saved decks".into();
-                self.decks.clear();
+                self.couldnt_read(editing.is_some());
                 return;
             }
         };
@@ -230,11 +235,11 @@ impl App {
             Ok(l) => l,
             Err(e) => {
                 log::error!("couldn't load decks: {:?}", e.kind());
-                self.status = "Couldn't read saved decks".into();
-                self.decks.clear();
+                self.couldnt_read(editing.is_some());
                 return;
             }
         };
+        self.unlisted = false;
         // What couldn't be saved a moment ago is newer than what was read.
         let mut unsaved: Vec<Entry> = core::mem::take(&mut self.decks).into_iter().filter(|e| e.dirty).collect();
         for (key, deck, _) in loaded.items {
@@ -257,6 +262,18 @@ impl App {
                     self.view = View::List;
                 }
             }
+        }
+    }
+
+    /// Show that, and keep what isn't saved yet.
+    fn couldnt_read(&mut self, editing: bool) {
+        self.unlisted = true;
+        self.status = "Couldn't read saved decks. Nothing was changed.".into();
+        self.decks.retain(|e| e.dirty);
+        self.list.clamp(self.decks.len(), self.visible_rows);
+        if editing {
+            self.form = None;
+            self.view = View::List;
         }
     }
 
@@ -394,6 +411,9 @@ impl App {
 
     pub fn on_foreground(&mut self) {
         self.screen.refresh_size();
+        if self.unlisted {
+            self.reload();
+        }
         self.update_pump();
         self.draw();
     }
@@ -937,6 +957,10 @@ impl App {
         let bottom = s.footer("R study · Enter cards · N new · P progress · F1 help");
         let w = s.size().x;
         let small = s.line_height(GlyphStyle::Small);
+        if self.decks.is_empty() && self.unlisted {
+            s.para(top + 10, bottom, GlyphStyle::Regular, "Couldn't read your decks just now. Nothing was changed. Leave the app and open it again.");
+            return self.status_line(bottom);
+        }
         if self.decks.is_empty() {
             let reg = s.line_height(GlyphStyle::Regular);
             garden::draw(s, top + 40, top + 180, &[0, 1, 2, 3, 4, 5, 6]);
