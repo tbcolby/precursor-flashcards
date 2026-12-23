@@ -8,7 +8,7 @@ Version 0.2. Not yet run on Renode or hardware: `capture.py` is written but unru
 
 - Multiple decks, up to 500 cards each, fronts and backs up to 300 characters. A demo deck ("Xous Basics") is added once on first run.
 - Browse: flip, next/previous, shuffle (unbiased, TRNG-seeded, without changing the stored order).
-- Study with spaced repetition: Leitner boxes with intervals of 0, 1, 3, 7, 16 and 35 days. Cards that are due come up in random order; grade each as Again (back to box 0, comes round again this session), Good (up one box) or Easy (up two). A summary shows what is next due. The deck list shows `due / total` per deck.
+- Study with spaced repetition: Leitner boxes with intervals of 0, 1, 3, 7, 16 and 35 days. Cards that are due come up in random order; grade each as Again (back to box 0, comes round again this session), Good (up one box) or Easy (up two). The answer screen says when each grade brings the card back, and a summary (also when you stop early) shows how it went and what is next due. A due date further off than the longest interval means the clock was wrong when the card was graded, so the card is due now. The deck list shows `due / total` per deck.
 - Import and export TSV over the LAN, started by you, with a one-time code, a two-minute limit and a cancel key.
 - Manage: export, delete (a real delete: each deck is its own PDDB key).
 
@@ -26,7 +26,7 @@ Every screen leaves with Backspace or F4 (the `∴` menu key belongs to the OS).
 
 ## Loading your own cards
 
-Write a TSV file: an optional `#name:` line, then `front<TAB>back` per line. Lines starting with `#` are comments; blank lines and lines without both sides are skipped (the app tells you how many).
+Write a TSV file: an optional `#name:` line, then `front<TAB>back` per line. Lines starting with `#` are comments (put a space before the `#` for a card that starts with one, as exports do); blank lines and lines without both sides are skipped (the app tells you how many).
 
 ```
 #name:Spanish Vocab
@@ -51,7 +51,7 @@ Three wrong codes end the transfer. Import accepts at most 64 KB, and that limit
 
 ## Storage
 
-Dictionary `flashcards`: one key per deck (`deck.` plus 16 random hex digits; a versioned JSON record holding the name, cards and each card's schedule) and a `meta` key that records that the demo deck was offered. A deck is rewritten (delete and recreate) only when its schedule changed: at the end of a study session, on leaving a deck, on losing focus. Decks are reloaded when the set of open PDDB bases changes. A deck that can't be read or is from a newer version is left alone and counted on screen.
+Dictionary `flashcards`: one key per deck (`deck.` plus 16 random hex digits; a versioned JSON record holding the name, cards and each card's schedule) and a `meta` key that records that the demo deck was offered. A deck is rewritten (delete and recreate) only when its schedule changed: at the end of a study session, on leaving a deck, on losing focus. If a save fails (a full store) the last saved copy is put back and the save is tried again later. Decks are reloaded when the set of open PDDB bases changes. A deck that can't be read or is from a newer version is left alone and counted on screen.
 
 Decks from 0.1 (a `_index` key plus binary `deck.<name>` keys) are converted to the new format on first start; an old key is deleted only after its replacement was written.
 
@@ -68,7 +68,7 @@ src/app.rs     keys -> core, storage, drawing
 src/net.rs     import/export worker threads
 ```
 
-Building: `bin/integrate --xous-root <xous-core> --grade <this repo>` from [xous-dev-toolkit](https://github.com/tbcolby/xous-dev-toolkit). Host tests: `cd core && cargo test` (27 tests). Manifest: `manifest-fragment.json`, key `flashcards` (GAM app name `gam::APP_NAME_FLASHCARDS`).
+Building: `bin/integrate --xous-root <xous-core> --grade <this repo>` from [xous-dev-toolkit](https://github.com/tbcolby/xous-dev-toolkit). Host tests: `cd core && cargo test` (31 tests). Manifest: `manifest-fragment.json`, key `flashcards` (GAM app name `gam::APP_NAME_FLASHCARDS`).
 
 ## Fixed from the 0.1 audit
 

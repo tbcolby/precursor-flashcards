@@ -17,6 +17,8 @@ pub struct Imported {
 /// Parse TSV. `truncated` says the transfer stopped at its size cap, so the last line may be
 /// partial and is dropped (0.1 kept it, giving a clipped final card).
 pub fn parse_tsv(data: &str, truncated: bool) -> Option<Imported> {
+    // Windows editors put a byte order mark in front of `#name:`.
+    let data = data.strip_prefix('\u{feff}').unwrap_or(data);
     let mut lines: Vec<&str> = data.lines().collect();
     if truncated && !data.ends_with('\n') {
         lines.pop();
@@ -24,17 +26,19 @@ pub fn parse_tsv(data: &str, truncated: bool) -> Option<Imported> {
     let mut name = None;
     let mut cards = Vec::new();
     let (mut skipped, mut over_limit) = (0, false);
-    for line in lines {
-        let line = line.trim();
+    for raw in lines {
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(n) = line.strip_prefix("#name:") {
+        if let Some(n) = raw.strip_prefix("#name:") {
             // an empty name means unnamed (0.1 saved the cards but never listed them)
             name = (!n.trim().is_empty()).then(|| clean_name(n));
             continue;
         }
-        if line.starts_with('#') {
+        // Only at the very start of a line: a card front may begin with '#'
+        // if there is a space before it, and exports put one there.
+        if raw.starts_with('#') {
             continue;
         }
         match line.split_once('\t') {
@@ -43,7 +47,7 @@ pub fn parse_tsv(data: &str, truncated: bool) -> Option<Imported> {
                     over_limit = true;
                     break;
                 }
-                cards.push((clip(f.trim(), MAX_FIELD_CHARS), clip(b.trim(), MAX_FIELD_CHARS)));
+                cards.push((clip(f.trim(), MAX_FIELD_CHARS), clip(b.trim().replace('\t', "  ").as_str(), MAX_FIELD_CHARS)));
             }
             _ => skipped += 1,
         }
@@ -60,7 +64,11 @@ pub fn cards_to_tsv(name: &str, cards: &[Card]) -> String {
     let flat = |s: &str| s.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect::<String>();
     let mut out = format!("#name:{}\n", clip(&flat(name), MAX_NAME_CHARS));
     for c in cards {
-        out.push_str(&flat(&c.front));
+        let front = flat(&c.front);
+        if front.starts_with('#') {
+            out.push(' ');
+        }
+        out.push_str(&front);
         out.push('\t');
         out.push_str(&flat(&c.back));
         out.push('\n');
@@ -82,6 +90,22 @@ mod tests {
         assert!(!i.over_limit);
         assert_eq!(parse_tsv("#name:X\n", false), None, "no cards, no deck");
         assert_eq!(parse_tsv("", false), None);
+    }
+
+    #[test]
+    fn cards_starting_with_a_hash_survive_a_round_trip() {
+        // They used to come back as comments, or as the deck's name.
+        let cards = [Card::new("#hashtag", "a tag"), Card::new("#name: is what?", "the name line")];
+        let i = parse_tsv(&cards_to_tsv("Signs", &cards), false).unwrap();
+        assert_eq!(i.name.as_deref(), Some("Signs"));
+        assert_eq!(to_cards(&i), cards);
+    }
+
+    #[test]
+    fn files_from_windows_and_spreadsheets() {
+        let i = parse_tsv("\u{feff}#name:Birds\r\nwren\ttiny\tbrown\r\n", false).unwrap();
+        assert_eq!(i.name.as_deref(), Some("Birds"));
+        assert_eq!(i.cards, [("wren".into(), "tiny  brown".into())]);
     }
 
     #[test]

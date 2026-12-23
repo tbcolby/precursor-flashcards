@@ -35,7 +35,19 @@ pub enum Grade {
 }
 
 impl CardState {
-    pub fn is_due(&self, today: u32) -> bool { self.due <= today }
+    /// Due today or earlier. A due day further off than the longest interval
+    /// can only come from a clock that was wrong when the card was graded; such
+    /// a card is due now instead of being lost for years.
+    pub fn is_due(&self, today: u32) -> bool {
+        self.due <= today || self.due - today > INTERVALS[MAX_BOX as usize]
+    }
+
+    /// Days until the card would come back if it were given `grade` now.
+    pub fn days_after(&self, grade: Grade) -> u32 {
+        let mut s = *self;
+        s.apply(grade, 0);
+        s.due
+    }
 
     pub fn is_new(&self) -> bool { self.reviews == 0 }
 
@@ -62,7 +74,7 @@ pub fn due_count(states: impl Iterator<Item = CardState>, today: u32) -> usize {
 
 /// Days until the soonest card comes due (`None` if nothing is scheduled after today).
 pub fn next_due_in(states: &[CardState], today: u32) -> Option<u32> {
-    states.iter().filter(|s| s.due > today).map(|s| s.due - today).min()
+    states.iter().filter(|s| !s.is_due(today)).map(|s| s.due - today).min()
 }
 
 /// A run through the cards that are due. Cards answered `Again` go to the back of the queue
@@ -74,6 +86,9 @@ pub struct Session {
     pub again: usize,
     pub good: usize,
     pub easy: usize,
+    /// Cards answered right without a miss this session.
+    pub first_time: usize,
+    missed: Vec<usize>,
 }
 
 impl Session {
@@ -84,7 +99,7 @@ impl Session {
             return Ok(None);
         }
         shuffle(e, &mut due)?;
-        Ok(Some(Session { total: due.len(), queue: due.into(), again: 0, good: 0, easy: 0 }))
+        Ok(Some(Session { total: due.len(), queue: due.into(), again: 0, good: 0, easy: 0, first_time: 0, missed: Vec::new() }))
     }
 
     /// Index of the card being reviewed, or `None` when the session is over.
@@ -99,6 +114,11 @@ impl Session {
         let Some(i) = self.queue.pop_front() else { return };
         if let Some(s) = states.get_mut(i) {
             s.apply(grade, today);
+        }
+        if grade == Grade::Again {
+            self.missed.push(i);
+        } else if !self.missed.contains(&i) {
+            self.first_time += 1;
         }
         match grade {
             Grade::Again => {
@@ -161,6 +181,30 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_clock_does_not_hide_cards_for_years() {
+        // Graded while the clock said 2099, then the clock was put right.
+        let mut s = CardState::default();
+        s.apply(Grade::Good, 47_000);
+        assert!(s.is_due(20_600));
+        assert_eq!(next_due_in(&[s], 20_600), None);
+        // The longest real interval is not mistaken for that.
+        let s = CardState { box_: MAX_BOX, due: 20_635, reviews: 9, lapses: 0 };
+        assert!(!s.is_due(20_600));
+    }
+
+    #[test]
+    fn days_after_matches_what_grading_does() {
+        for b in 0..=MAX_BOX {
+            for g in [Grade::Again, Grade::Good, Grade::Easy] {
+                let s = CardState { box_: b, due: 5, reviews: 1, lapses: 0 };
+                let mut t = s;
+                t.apply(g, 1000);
+                assert_eq!(s.days_after(g), t.due - 1000);
+            }
+        }
+    }
+
+    #[test]
     fn sanitize_clamps_a_bad_box() {
         let mut s = CardState { box_: 200, ..CardState::default() };
         s.sanitize();
@@ -171,7 +215,7 @@ mod tests {
     fn session_serves_only_due_cards_and_repeats_misses() {
         let mut states = vec![
             CardState::default(),                                          // new, due
-            CardState { box_: 2, due: 100, reviews: 2, lapses: 0 },        // not due
+            CardState { box_: 2, due: 40, reviews: 2, lapses: 0 },         // not due
             CardState { box_: 1, due: 5, reviews: 1, lapses: 0 },          // due
         ];
         let mut sess = Session::start(&states, 10, &mut XorShift(3)).unwrap().unwrap();
@@ -187,7 +231,8 @@ mod tests {
         sess.grade(&mut states, Grade::Easy, 10);
         assert_eq!(sess.current(), None);
         assert_eq!((sess.again, sess.good, sess.easy, sess.reviewed()), (1, 1, 1, 3));
-        assert_eq!(states[1].due, 100, "a card that wasn't due is untouched");
+        assert_eq!(sess.first_time, 1);
+        assert_eq!(states[1].due, 40, "a card that wasn't due is untouched");
         assert_eq!(states[first].lapses, 1);
         assert!(states[first].due > 10, "after Easy it is scheduled out");
         sess.grade(&mut states, Grade::Good, 10); // over: nothing happens
@@ -196,7 +241,7 @@ mod tests {
 
     #[test]
     fn nothing_due_means_no_session_and_no_entropy_used() {
-        let states = vec![CardState { box_: 1, due: 50, reviews: 1, lapses: 0 }];
+        let states = vec![CardState { box_: 1, due: 40, reviews: 1, lapses: 0 }];
         assert!(Session::start(&states, 10, &mut Broken).unwrap().is_none());
         assert!(Session::start(&[], 10, &mut Broken).unwrap().is_none());
     }
