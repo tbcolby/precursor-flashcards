@@ -239,7 +239,9 @@ impl App {
                 return;
             }
         };
-        self.unlisted = false;
+        if core::mem::take(&mut self.unlisted) {
+            self.status.clear();
+        }
         // What couldn't be saved a moment ago is newer than what was read.
         let mut unsaved: Vec<Entry> = core::mem::take(&mut self.decks).into_iter().filter(|e| e.dirty).collect();
         for (key, deck, _) in loaded.items {
